@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "nordstellar-mcp",
   "display_name": "NordStellar MCP",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Connect your AI assistant to NordStellar with browser login; proxies MCP to NordStellar's remote server.",
   "author": {
     "name": "NordStellar"
@@ -28,7 +28,7 @@
     "remote_mcp_url": {
       "type": "string",
       "title": "Remote MCP URL",
-      "description": "NordStellar MCP endpoint (Streamable HTTP). Ask your account manager if unsure.",
+      "description": "NordStellar MCP endpoint (Streamable HTTP) for your region. US: https://platform-mcp.nordstellar.com/mcp, EU: https://platform-mcp-eu.nordstellar.com/mcp. Ask your account manager if unsure.",
       "required": false,
       "default": "https://platform-mcp.nordstellar.com/mcp"
     }
