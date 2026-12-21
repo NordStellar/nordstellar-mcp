@@ -7,14 +7,20 @@ using that JWT as a Bearer token.  Re-authenticates transparently when the
 token expires.
 
 Usage:
-  nordstellar-mcp <remote_mcp_url>
-  nordstellar-mcp --logout
+  nordstellar-mcp [--region {us,eu}] [<remote_mcp_url>]
+  nordstellar-mcp --logout [--region {us,eu}]
 
-  Or set NORDSTELLAR_REMOTE_MCP_URL (e.g. MCPB / Claude Desktop extensions).
+  Or set NORDSTELLAR_REMOTE_MCP_URL / NORDSTELLAR_REGION (e.g. MCPB / Claude
+  Desktop extensions).
 
-  uvx nordstellar-mcp https://platform-mcp.nordstellar.com/mcp
+  uvx nordstellar-mcp                      # US (default)
+  uvx nordstellar-mcp --region eu          # EU
+  uvx nordstellar-mcp https://platform-mcp-eu.nordstellar.com/mcp   # region inferred
 
-  Pin a release: uvx --from 'nordstellar-mcp==0.1.6' nordstellar-mcp https://...
+  Each region has its own platform API, login and stored session; the region
+  is inferred from a known MCP URL, otherwise taken from --region (default us).
+
+  Pin a release: uvx --from 'nordstellar-mcp==0.1.7' nordstellar-mcp https://...
 
 Cursor mcp.json:
   "nordstellar-mcp": {
@@ -61,11 +67,45 @@ from mcp.shared.exceptions import McpError
 
 T = TypeVar("T")
 
-BACKEND_BASE = "https://platform-api.nordstellar.com"
+
+@dataclass(frozen=True, slots=True)
+class Region:
+    """A NordStellar deployment: its MCP endpoint, platform API and session slot."""
+
+    name: str
+    mcp_url: str
+    api_base: str
+    # Separate keyring *service* per region: each region has its own identity
+    # provider, so its cookies must never be loaded into another region's jar.
+    # A distinct service (not just a distinct account) matters on Windows, where
+    # keyring emulates multiple accounts per service by shuffling one shared
+    # credential, which concurrent US/EU proxies could race on.
+    keyring_service: str
+
+    @property
+    def mcp_host(self) -> str:
+        return (urllib.parse.urlparse(self.mcp_url).hostname or "").lower()
+
+
+REGIONS: dict[str, Region] = {
+    "us": Region(
+        name="us",
+        mcp_url="https://platform-mcp.nordstellar.com/mcp",
+        api_base="https://platform-api.nordstellar.com",
+        keyring_service="NordStellar MCP",  # pre-region name, kept so US sessions survive upgrade
+    ),
+    "eu": Region(
+        name="eu",
+        mcp_url="https://platform-mcp-eu.nordstellar.com/mcp",
+        api_base="https://platform-api-eu.nordstellar.com",
+        keyring_service="NordStellar MCP (EU)",
+    ),
+}
+DEFAULT_REGION = "us"
+
 _LOOPBACK_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
 _ALLOWED_SCHEMES = {"http", "https"}
 
-_KEYRING_SERVICE = "NordStellar MCP"
 _KEYRING_ACCOUNT = "session-cookies"
 
 _PARENT_WATCHDOG_INTERVAL = 5.0
@@ -97,15 +137,65 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "remote_mcp_url",
         nargs="?",
         help=(
-            "Remote MCP server URL. If omitted, NORDSTELLAR_REMOTE_MCP_URL is used."
+            "Remote MCP server URL. Overridden by NORDSTELLAR_REMOTE_MCP_URL. "
+            "If neither is set, the selected region's endpoint is used."
+        ),
+    )
+    parser.add_argument(
+        "--region",
+        choices=sorted(REGIONS),
+        help=(
+            "NordStellar region to sign in to (also NORDSTELLAR_REGION). "
+            "Inferred from the MCP URL when it is a known endpoint; "
+            f"defaults to {DEFAULT_REGION}."
         ),
     )
     parser.add_argument(
         "--logout",
         action="store_true",
-        help="Clear stored NordStellar session cookies from the OS keyring and exit.",
+        help=(
+            "Clear stored NordStellar session cookies from the OS keyring and exit. "
+            "Clears every region unless --region is given (NORDSTELLAR_REGION is "
+            "ignored here)."
+        ),
     )
     return parser
+
+
+def _region_from_env_or_arg(region_arg: str | None) -> Region | None:
+    """Return the explicitly requested region (--region, then NORDSTELLAR_REGION)."""
+    name = region_arg or os.environ.get("NORDSTELLAR_REGION", "").strip().lower()
+    if not name:
+        return None
+    if name not in REGIONS:
+        raise SystemExit(
+            f"Unknown NordStellar region '{name}'. "
+            f"Choose one of: {', '.join(sorted(REGIONS))}."
+        )
+    return REGIONS[name]
+
+
+def _resolve_target(url: str, explicit: Region | None) -> tuple[str, Region]:
+    """
+    Return the MCP URL to proxy to and the region whose platform API issues its token.
+
+    A known MCP endpoint determines the region by itself; an explicit region
+    that disagrees with it is an error, since the token would be rejected.
+    Any other URL (e.g. a local server) uses the explicit or default region.
+    """
+    if not url:
+        region = explicit or REGIONS[DEFAULT_REGION]
+        return region.mcp_url, region
+
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    inferred = next((r for r in REGIONS.values() if r.mcp_host == host), None)
+    if explicit and inferred and explicit is not inferred:
+        raise SystemExit(
+            f"Region '{explicit.name}' does not match MCP URL {url}, which is the "
+            f"'{inferred.name}' endpoint. Drop --region/NORDSTELLAR_REGION or use "
+            f"{explicit.mcp_url}."
+        )
+    return url, explicit or inferred or REGIONS[DEFAULT_REGION]
 
 
 def _count_stored_cookies(value: str) -> int | None:
@@ -118,7 +208,7 @@ def _count_stored_cookies(value: str) -> int | None:
     return None
 
 
-def _logout() -> int:
+def _logout(regions: list[Region]) -> int:
     backend_name = type(keyring.get_keyring()).__name__
     if backend_name == "NullKeyring":
         print(
@@ -127,40 +217,50 @@ def _logout() -> int:
         )
         return 0
 
-    try:
-        value = keyring.get_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
-    except Exception as exc:
-        print(f"NordStellar: Failed to access keyring: {exc}", file=sys.stderr)
-        return 1
+    status = 0
+    for region in regions:
+        label = region.name.upper()
+        try:
+            value = keyring.get_password(region.keyring_service, _KEYRING_ACCOUNT)
+        except Exception as exc:
+            # Keep going: a failure on one region must not leave the others signed in.
+            print(
+                f"NordStellar: Failed to read stored {label} cookies: {exc}",
+                file=sys.stderr,
+            )
+            status = 1
+            continue
 
-    if not value:
-        print(
-            f"NordStellar: No stored cookies found in {backend_name}.",
-            file=sys.stderr,
-        )
-        return 0
+        if not value:
+            print(
+                f"NordStellar: No stored {label} cookies found in {backend_name}.",
+                file=sys.stderr,
+            )
+            continue
 
-    try:
-        keyring.delete_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
-    except keyring.errors.PasswordDeleteError as exc:
-        print(f"NordStellar: Failed to clear stored cookies: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"NordStellar: Failed to clear stored cookies: {exc}", file=sys.stderr)
-        return 1
+        try:
+            keyring.delete_password(region.keyring_service, _KEYRING_ACCOUNT)
+        except Exception as exc:
+            print(
+                f"NordStellar: Failed to clear stored {label} cookies: {exc}",
+                file=sys.stderr,
+            )
+            status = 1
+            continue
 
-    cookie_count = _count_stored_cookies(value)
-    if cookie_count is None:
-        print(
-            f"NordStellar: Cleared stored cookies from {backend_name}.",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            f"NordStellar: Cleared {cookie_count} stored cookie(s) from {backend_name}.",
-            file=sys.stderr,
-        )
-    return 0
+        cookie_count = _count_stored_cookies(value)
+        if cookie_count is None:
+            print(
+                f"NordStellar: Cleared stored {label} cookies from {backend_name}.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"NordStellar: Cleared {cookie_count} stored {label} cookie(s) "
+                f"from {backend_name}.",
+                file=sys.stderr,
+            )
+    return status
 
 
 def _validate_mcp_url(url: str) -> None:
@@ -252,30 +352,31 @@ class _KeyringBackend(_CookieBackend):
       - Linux: Freedesktop Secret Service (GNOME Keyring / KWallet)
     """
 
-    def __init__(self, backend_name: str) -> None:
+    def __init__(self, backend_name: str, service: str) -> None:
         self.name = backend_name
+        self._service = service
 
     def save(self, cookies: dict[str, Any]) -> None:
         try:
-            keyring.delete_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
+            keyring.delete_password(self._service, _KEYRING_ACCOUNT)
         except keyring.errors.PasswordDeleteError:
             pass
-        keyring.set_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT, json.dumps(cookies))
+        keyring.set_password(self._service, _KEYRING_ACCOUNT, json.dumps(cookies))
 
     def load(self) -> dict[str, Any] | None:
-        value = keyring.get_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
+        value = keyring.get_password(self._service, _KEYRING_ACCOUNT)
         if not value:
             return None
         return json.loads(value)
 
     def clear(self) -> None:
         try:
-            keyring.delete_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
+            keyring.delete_password(self._service, _KEYRING_ACCOUNT)
         except keyring.errors.PasswordDeleteError:
             pass
 
 
-def _create_cookie_backend() -> _CookieBackend:
+def _create_cookie_backend(service: str) -> _CookieBackend:
     try:
         kr = keyring.get_keyring()
         backend_name = type(kr).__name__
@@ -285,9 +386,9 @@ def _create_cookie_backend() -> _CookieBackend:
             raise RuntimeError("keyring resolved to NullKeyring")
 
         # Smoke-test: attempt a read to verify the backend works.
-        keyring.get_password(_KEYRING_SERVICE, _KEYRING_ACCOUNT)
+        keyring.get_password(service, _KEYRING_ACCOUNT)
 
-        return _KeyringBackend(backend_name)
+        return _KeyringBackend(backend_name, service)
     except Exception as exc:
         log.info("keyring unavailable (%s), using in-memory cookie store", exc)
         return _CookieBackend()
@@ -302,8 +403,8 @@ class CookieStore:
     current in-memory-only behaviour.
     """
 
-    def __init__(self) -> None:
-        self._backend = _create_cookie_backend()
+    def __init__(self, service: str) -> None:
+        self._backend = _create_cookie_backend(service)
         log.info("Cookie store backend: %s", self._backend.name)
 
     def save(self, client: httpx.AsyncClient) -> None:
@@ -364,10 +465,11 @@ class AuthState:
       - extract_jwt      → URL-decode AccessToken cookie, parse JSON, return Token
     """
 
-    def __init__(self) -> None:
+    def __init__(self, region: Region) -> None:
+        self._api_base = region.api_base
         # follow_redirects=True for all calls except initiate-login (overridden per-request)
         self._client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
-        self._cookie_store = CookieStore()
+        self._cookie_store = CookieStore(region.keyring_service)
         if self._cookie_store.load(self._client):
             log.info("Restored session from secure storage")
 
@@ -378,7 +480,7 @@ class AuthState:
         """POST /auth/refresh-token; return True if a new AccessToken cookie was set."""
         try:
             resp = await self._client.post(
-                f"{BACKEND_BASE}/auth/refresh-token",
+                f"{self._api_base}/auth/refresh-token",
                 headers={"Content-Type": "application/json"},
             )
             if resp.status_code == 200 and self.is_authenticated():
@@ -464,7 +566,7 @@ class AuthState:
 
             encoded = urllib.parse.quote(callback_uri, safe="")
             init_resp = await self._client.get(
-                f"{BACKEND_BASE}/auth/initiate-login/{encoded}",
+                f"{self._api_base}/auth/initiate-login/{encoded}",
                 headers={"Accept": "application/json"},
                 follow_redirects=False,
             )
@@ -509,7 +611,7 @@ class AuthState:
             raise RuntimeError("OAuth callback state mismatch")
 
         login_resp = await self._client.post(
-            f"{BACKEND_BASE}/auth/login",
+            f"{self._api_base}/auth/login",
             json={
                 "authorization_code": result["code"],
                 "state": result["state"],
@@ -1240,9 +1342,9 @@ def _schedule_hard_exit() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _run(url: str) -> None:
+async def _run(url: str, region: Region) -> None:
     initial_ppid = os.getppid()
-    auth = AuthState()
+    auth = AuthState(region)
     conn = ConnectionManager()
     reauth_lock = asyncio.Lock()
     background_tasks: list[asyncio.Task[None]] = []
@@ -1325,23 +1427,25 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
 
     if args.logout:
-        return _logout()
+        # Only the --region flag narrows logout. NORDSTELLAR_REGION is ambient
+        # run config (e.g. a shell profile) and must not leave other regions signed in.
+        return _logout([REGIONS[args.region]] if args.region else list(REGIONS.values()))
 
-    url = os.environ.get("NORDSTELLAR_REMOTE_MCP_URL", "").strip() or (
+    explicit_region = _region_from_env_or_arg(args.region)
+    url =os.environ.get("NORDSTELLAR_REMOTE_MCP_URL", "").strip() or (
         args.remote_mcp_url or ""
-    )
-    if not url:
-        _build_arg_parser().print_usage(sys.stderr)
-        print(
-            "Set NORDSTELLAR_REMOTE_MCP_URL or pass <remote_mcp_url>.\n"
-            "Use --logout to clear stored NordStellar session cookies.",
-            file=sys.stderr,
-        )
-        return 1
+    ).strip()
+    if url:
+        _validate_mcp_url(url)
+    url, region = _resolve_target(url, explicit_region)
 
-    _validate_mcp_url(url)
-    log.info("Starting NordStellar MCP proxy → %s", url)
-    asyncio.run(_run(url))
+    log.info(
+        "Starting NordStellar MCP proxy → %s (region: %s, auth: %s)",
+        url,
+        region.name,
+        region.api_base,
+    )
+    asyncio.run(_run(url, region))
     return 0
 
 

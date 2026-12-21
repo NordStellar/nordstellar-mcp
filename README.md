@@ -38,7 +38,7 @@ Add the NordStellar MCP server to your AI assistant’s MCP configuration (e.g. 
 }
 ```
 
-`uvx` pulls the [`nordstellar-mcp`](https://pypi.org/project/nordstellar-mcp/) package from PyPI. To pin a version, use e.g. `"--from", "nordstellar-mcp==0.1.6"` before the tool name in `args`.
+`uvx` pulls the [`nordstellar-mcp`](https://pypi.org/project/nordstellar-mcp/) package from PyPI. To pin a version, use e.g. `"--from", "nordstellar-mcp==0.1.7"` before the tool name in `args`.
 
 To run the same from a shell:
 
@@ -46,7 +46,33 @@ To run the same from a shell:
 uvx nordstellar-mcp https://platform-mcp.nordstellar.com/mcp
 ```
 
-The default endpoint is `https://platform-mcp.nordstellar.com/mcp`. Contact your NordStellar administrator if you need a different URL.
+#### Choose your region
+
+NordStellar runs separate US and EU regions. Each has its own endpoint and sign-in, so use the one your account lives in:
+
+| Region | MCP endpoint |
+| --- | --- |
+| US (default) | `https://platform-mcp.nordstellar.com/mcp` |
+| EU | `https://platform-mcp-eu.nordstellar.com/mcp` |
+
+Either pass the region's endpoint as the URL, or pass `--region` and leave the URL out. For the EU region:
+
+```json
+{
+  "nordstellar-mcp": {
+    "command": "uvx",
+    "args": ["nordstellar-mcp", "--region", "eu"]
+  }
+}
+```
+
+```bash
+uvx nordstellar-mcp --region eu
+# same as
+uvx nordstellar-mcp https://platform-mcp-eu.nordstellar.com/mcp
+```
+
+The region can also be set with the `NORDSTELLAR_REGION` environment variable (`us` or `eu`). With neither a URL nor a region, the US endpoint is used. In the Claude Desktop extension, set **Remote MCP URL** to your region's endpoint. Contact your NordStellar administrator if you're unsure which region your account is in.
 
 ### 2. First-time login
 
@@ -81,7 +107,7 @@ npx skills add https://github.com/NordStellar/nordstellar-mcp/tree/main/skills/m
 
 ## Credential storage
 
-Session cookies are saved in your OS credential store under the service name `NordStellar MCP`:
+Session cookies are saved in your OS credential store under the service name `NordStellar MCP` (US) or `NordStellar MCP (EU)` (EU):
 
 - **macOS** — Keychain
 - **Windows** — Credential Locker
@@ -95,10 +121,10 @@ Any application running as your user account may be able to read stored credenti
 
 To remove stored session cookies, use one of the following:
 
-- Any platform: run `nordstellar-mcp --logout`
-- macOS: run `security delete-generic-password -s "NordStellar MCP"`
-- Windows: remove the Generic Credential named `NordStellar MCP` from Credential Manager
-- Linux: remove the `NordStellar MCP` secret from your Secret Service keyring (for example with Seahorse or KWallet Manager)
+- Any platform: run `nordstellar-mcp --logout` (all regions) or `nordstellar-mcp --logout --region eu` (one region)
+- macOS: run `security delete-generic-password -s "NordStellar MCP"` (US) or `security delete-generic-password -s "NordStellar MCP (EU)"` (EU)
+- Windows: remove the Generic Credential named `NordStellar MCP` (US) or `NordStellar MCP (EU)` (EU) from Credential Manager
+- Linux: remove the `NordStellar MCP` (US) or `NordStellar MCP (EU)` (EU) secret from your Secret Service keyring (for example with Seahorse or KWallet Manager)
 
 ## Requirements
 
